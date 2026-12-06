@@ -64,6 +64,8 @@ nav a:focus-visible,.row a:focus-visible,.linkbtn:focus-visible{outline:3px soli
 .signout{background:none;border:1px solid var(--line);border-radius:6px;padding:6px 12px;font:inherit;font-size:14px;cursor:pointer;color:var(--ink)}
 .loginCard{background:var(--panel);padding:20px;border-radius:10px;border:1px solid var(--line);max-width:380px}
 .err{color:#b42318;font-size:14px;min-height:1.3em;margin:10px 0 0}
+.setting{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;margin-bottom:12px}
+.hint{color:var(--mute);font-size:14px;margin:6px 0 0}
 @media (prefers-reduced-motion:no-preference){.row{transition:border-color .15s}.row:hover{border-color:var(--ink)}}
 </style>
 </head>
@@ -79,6 +81,7 @@ nav a:focus-visible,.row a:focus-visible,.linkbtn:focus-visible{outline:3px soli
   <button type="button" class="show-all" id="showAll" aria-expanded="false">Show all</button>
   <div id="best"></div>
   <div id="list"></div>
+  <section id="adminPanel" hidden><h2 style="font-size:18px;margin:0 0 10px">Admin actions</h2><div id="adminBody"></div></section>
   <!-- EXPORT/IMPORT DISABLED until email login is added (re-enable together with the JS block at the bottom)
   <div class="tools"><button id="expJson" type="button">Export JSON</button><button id="expCsv" type="button">Export CSV</button><button id="impBtn" type="button">Import JSON</button><input id="impFile" type="file" accept="application/json,.json" hidden></div>
   -->
@@ -141,9 +144,10 @@ const TYPES = {
     ["done","Done (closes it)","check"],["notes","Notes","area"]]},
   note:    {label:"Note",    color:"var(--note)",    fields:[["notes","Details","area"]]}
 };
-// Per-entry "Share with family" option is hidden for now. Everything is shared (the database defaults shared=true),
-// and every entry still gets its creator's id. Set to true later to show the option.
+// App settings live in the app_settings table and are changed from the Admin page.
+// "sharing" shows or hides the per-entry "Share with family" option (hidden by default).
 const FEATURES = { sharing: false };
+let settings = {sharing:false}, isAdmin = false;
 const DEFAULT_SHARED = {tool:true, waste:true, contact:true, task:false, card:false, note:false};
 const DEMO = new URLSearchParams(location.search).has("demo");   // open the site with ?demo for sample data only
 const PHOTO_TYPES = ["tool","waste","note","contact"], MAX_PHOTOS = 3;
@@ -226,8 +230,8 @@ function makeDemo(){
 }
 // DEMO-END
 let entries = [], typeFilter = null, tagFilter = null, editing = null, showDone = false, showAll = false, kindFilter = null;
-const PAGES = {home:{label:"Home",types:null}, items:{label:"Items",types:["tool","waste"]}, cards:{label:"Cards",types:["card"]}, contacts:{label:"Contacts",types:["contact"]}, tasks:{label:"Reminders",types:["task"]}};
-const curPage = () => { const h=(location.hash||"").replace("#",""); return PAGES[h] ? h : "home"; };
+const PAGES = {home:{label:"Home",types:null}, items:{label:"Items",types:["tool","waste"]}, cards:{label:"Cards",types:["card"]}, contacts:{label:"Contacts",types:["contact"]}, tasks:{label:"Reminders",types:["task"]}, admin:{label:"Admin",types:[]}};
+const curPage = () => { const h=(location.hash||"").replace("#",""); if(h==="admin" && !isAdmin) return "home"; return PAGES[h] ? h : "home"; };
 const pad = n => String(n).padStart(2,"0");
 const ymd = d => d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate());
 const todayStr = () => ymd(new Date());
@@ -285,7 +289,11 @@ function render(){
   if(DEMO) $("notice").innerHTML = '<div class="notice">Demo mode: sample data only. Nothing here is real, and changes reset when you reload.</div>';
   else if(!sb) $("notice").innerHTML = '<div class="notice">Local mode: data stays in this browser only. Add your Supabase details in index.html to sync across devices.</div>';
   const p = curPage(), pt = PAGES[p].types || Object.keys(TYPES);
-  $("nav").innerHTML = Object.entries(PAGES).map(([k,v]) => `<a href="#${k}"${k===p?' aria-current="page"':""}>${v.label}</a>`).join("");
+  $("nav").innerHTML = Object.entries(PAGES).filter(([k]) => k!=="admin" || isAdmin).map(([k,v]) => `<a href="#${k}"${k===p?' aria-current="page"':""}>${v.label}</a>`).join("");
+  const adm = p==="admin";
+  ["q","types","tags","showAll","best","list"].forEach(id => $(id).hidden = adm);
+  $("adminPanel").hidden = !adm; $("add").hidden = adm || !(!sb || me);
+  if(adm){ $("strips").innerHTML = ""; renderAdmin(); return; }
   const q = $("q").value.trim().toLowerCase();
   const base = entries.filter(e => pt.includes(e.type));
   let chips = pt.length>1 ? pt.map(k => `<button class="chip" data-type="${k}" aria-pressed="${typeFilter===k}">${TYPES[k].label}</button>`).join("") : "";
@@ -498,13 +506,33 @@ $("photoGrid").onclick = async ev => {
   if(a){ ev.preventDefault(); if(DEMO) return; await signed([a.dataset.full]); const u = urlCache.get(a.dataset.full)?.url; if(u) window.open(u, "_blank", "noopener"); }
 };
 
+// ---- admin settings
+async function loadSettings(){
+  if(!sb) return;
+  try{ const {data,error} = await sb.from("app_settings").select("key,value"); if(!error && data) data.forEach(r => { settings[r.key] = r.value; }); }catch(_){}
+  FEATURES.sharing = settings.sharing === true;
+}
+function renderAdmin(){
+  $("adminBody").innerHTML = `<div class="setting"><label class="chk"><input type="checkbox" id="adm_sharing"${settings.sharing===true?" checked":""}> Show the “Share with family” option</label>
+    <p class="hint">Lets people mark each entry as shared or private. Turning this off only hides the option: entries already marked private stay private. Other users see the change the next time they open or reload the app.</p>
+    <p id="admMsg" role="status" class="hint"></p></div>`;
+}
+async function setSetting(key, value){
+  const msg = $("admMsg"); msg.textContent = "Saving…";
+  const {error} = await sb.from("app_settings").upsert({key, value, updated_at:new Date().toISOString()});
+  if(error){ msg.textContent = "Could not save: "+error.message+" (has setup-admin.sql been run?)"; $("adm_sharing").checked = settings.sharing === true; return; }
+  settings[key] = value; FEATURES.sharing = settings.sharing === true; msg.textContent = "Saved.";
+}
+$("adminBody").addEventListener("change", ev => { if(ev.target.id==="adm_sharing") setSetting("sharing", ev.target.checked); });
+
 // ---- login (Supabase Auth, email + password). Local mode (no Supabase keys) skips it.
 let me = null, loadedFor;
 function setSession(session){
   me = session?.user?.id || null;
+  isAdmin = session?.user?.app_metadata?.role === "admin";
   const on = !sb || !!me;
   $("app").hidden = !on; $("loginBox").hidden = on; $("add").hidden = !on; $("signOut").hidden = !sb || !me;
-  if(on){ if(loadedFor !== me){ loadedFor = me; refresh(); } }
+  if(on){ if(loadedFor !== me){ loadedFor = me; loadSettings().then(refresh); } }
   else { loadedFor = undefined; entries = []; }
 }
 async function boot(){
