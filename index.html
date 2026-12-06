@@ -27,7 +27,11 @@ h1{font-size:22px;margin:0 0 14px;font-weight:600}
 .row .t{font-weight:600}
 .row .d{color:var(--mute);font-size:14px;white-space:pre-line}
 .row .tags{font-size:13px;color:var(--mute);margin-top:2px}
-.row .side{padding:10px 14px;font-weight:600;font-size:20px;align-self:center}
+.row .side{padding:10px 14px;font-weight:600;font-size:20px;align-self:center;display:flex;align-items:center;gap:10px}
+.thumb{width:46px;height:46px;object-fit:cover;border-radius:6px;border:1px solid var(--line);background:#eee}
+.pgrid{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}.pitem{position:relative}
+.pitem img{width:84px;height:84px;object-fit:cover;border-radius:8px;border:1px solid var(--line);display:block;background:#eee}
+.prm{position:absolute;top:-6px;right:-6px;width:28px;height:28px;border-radius:50%;border:1px solid var(--ink);background:#fff;cursor:pointer;font-size:13px;padding:0;color:var(--ink)}
 .stepper{display:flex;align-items:center;gap:6px}.step{width:38px;height:38px;border-radius:50%;border:1px solid var(--ink);background:#fff;font:inherit;font-size:20px;line-height:1;cursor:pointer;padding:0;color:var(--ink)}.step:active{background:var(--line)}.q{min-width:26px;text-align:center}
 .empty{color:var(--mute);padding:30px 0;text-align:center}
 .notice{background:#fff7e0;border:1px solid #e8c766;padding:8px 12px;border-radius:6px;font-size:14px;margin-bottom:12px}
@@ -100,6 +104,12 @@ nav a:focus-visible,.row a:focus-visible,.linkbtn:focus-visible{outline:3px soli
     <label for="f_title">Name</label>
     <input id="f_title" required>
     <div id="dyn"></div>
+    <div id="photoBox" hidden>
+      <label>Photos (up to 3)</label>
+      <div id="photoGrid" class="pgrid"></div>
+      <button type="button" class="chip" id="addPhoto">+ Add photo</button>
+      <input id="f_photo" type="file" accept="image/*" multiple hidden>
+    </div>
     <label for="f_tags">Tags (comma separated, e.g. gardening, plumbing)</label>
     <input id="f_tags">
     <label class="chk" id="shareRow" hidden><input id="f_shared" type="checkbox"> Share with family</label>
@@ -135,8 +145,86 @@ const TYPES = {
 // and every entry still gets its creator's id. Set to true later to show the option.
 const FEATURES = { sharing: false };
 const DEFAULT_SHARED = {tool:true, waste:true, contact:true, task:false, card:false, note:false};
+const DEMO = new URLSearchParams(location.search).has("demo");   // open the site with ?demo for sample data only
+const PHOTO_TYPES = ["tool","waste","note","contact"], MAX_PHOTOS = 3;
+let photos = [], newPhotos = [], removedPhotos = [], demoData = null;
 const $ = id => document.getElementById(id);
-const sb = (SUPABASE_URL && SUPABASE_KEY) ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
+const sb = (!DEMO && SUPABASE_URL && SUPABASE_KEY) ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
+
+// ---- photos
+const photosEnabled = type => (!!sb || DEMO) && PHOTO_TYPES.includes(type);
+const urlCache = new Map();
+async function signed(paths){
+  const need = paths.filter(x => !(urlCache.get(x)?.exp > Date.now()));
+  if(DEMO) need.forEach(x => urlCache.set(x,{url:x,exp:Infinity}));
+  else if(need.length && sb){
+    const {data} = await sb.storage.from("photos").createSignedUrls(need, 3600);
+    (data||[]).forEach(d => { if(d.signedUrl) urlCache.set(d.path,{url:d.signedUrl,exp:Date.now()+3300e3}); });
+  }
+}
+async function hydrate(root){
+  const imgs = [...root.querySelectorAll("img[data-path]")]; if(!imgs.length) return;
+  await signed([...new Set(imgs.map(i => i.dataset.path))]);
+  imgs.forEach(i => { const u = urlCache.get(i.dataset.path)?.url; if(u) i.src = u; });
+}
+async function shrink(file, max, q){
+  let bmp; try{ bmp = await createImageBitmap(file, {imageOrientation:"from-image"}); } catch(_){ bmp = await createImageBitmap(file); }
+  const k = Math.min(1, max/Math.max(bmp.width,bmp.height)), c = document.createElement("canvas");
+  c.width = Math.round(bmp.width*k); c.height = Math.round(bmp.height*k);
+  c.getContext("2d").drawImage(bmp,0,0,c.width,c.height); if(bmp.close) bmp.close();
+  return new Promise((res,rej) => c.toBlob(b => b ? res(b) : rej(new Error("could not read that image")), "image/jpeg", q));
+}
+const blobUrl = b => new Promise(res => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(b); });
+async function uploadPhoto(entryId, ph){
+  if(DEMO) return {p: await blobUrl(ph.full), t: await blobUrl(ph.thumb)};
+  const id = crypto.randomUUID(), p = entryId+"/"+id+".jpg", t = entryId+"/"+id+"_t.jpg", st = sb.storage.from("photos");
+  let r = await st.upload(p, ph.full, {contentType:"image/jpeg"}); if(r.error) throw r.error;
+  r = await st.upload(t, ph.thumb, {contentType:"image/jpeg"}); if(r.error) throw r.error;
+  return {p,t};
+}
+async function removeFiles(list){
+  if(!sb || !list.length) return;
+  try{ await sb.storage.from("photos").remove(list.flatMap(x => [x.p, x.t])); } catch(e){ console.warn(e); }
+}
+function renderPhotoGrid(){
+  const total = photos.length + newPhotos.length;
+  $("photoGrid").innerHTML =
+    photos.map((ph,i) => `<span class="pitem"><a href="#" class="plink" data-full="${esc(ph.p)}"><img data-path="${esc(ph.t)}" alt="Photo ${i+1}"></a><button type="button" class="prm" data-i="${i}" aria-label="Remove photo ${i+1}">✕</button></span>`).join("") +
+    newPhotos.map((ph,i) => `<span class="pitem"><img src="${ph.url}" alt="New photo ${i+1}"><button type="button" class="prm" data-n="${i}" aria-label="Remove new photo ${i+1}">✕</button></span>`).join("");
+  $("addPhoto").hidden = total >= MAX_PHOTOS;
+  hydrate($("photoGrid"));
+}
+
+// ---- demo data (sample only; used when the page is opened with ?demo)
+// DEMO-START
+const phSvg = (label, color) => "data:image/svg+xml;utf8," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240"><rect width="100%" height="100%" fill="${color}"/><text x="50%" y="52%" fill="#fff" font-family="sans-serif" font-size="26" text-anchor="middle">${label}</text></svg>`);
+function makeDemo(){
+  const ago = n => new Date(Date.now()-n*864e5).toISOString();
+  const photo = (label,color) => [{p:phSvg(label,color), t:phSvg(label,color)}];
+  const E = (type,title,tags,data,age=10) => ({id:crypto.randomUUID(), type, title, tags, data:{...data,_updated:ago(age/2)}, created_at:ago(age), user_id:null});
+  const day = n => +inDays(n).slice(8,10);
+  return [
+    E("tool","Cordless drill",["diy"],{qty:1,location:"Garage, shelf 2",notes:"Two batteries in the case",_photos:photo("Sample photo","#0f766e")},30),
+    E("tool","Garden shears",["gardening"],{qty:2,location:"Balcony cabinet",_photos:photo("Sample photo","#3b5bdb")},20),
+    E("tool","Pipe wrench",["plumbing"],{qty:1,location:"Under the kitchen sink"},15),
+    E("tool","AA batteries",["household"],{qty:6,location:"Drawer 3"},8),
+    E("tool","Air purifier",["household"],{qty:1,location:"Living room",renews:inDays(18),notes:"Warranty ends soon"},60),
+    E("waste","Old bicycle",["sell"],{qty:1,location:"Parking area",price:4000,_photos:photo("Sample photo","#7c3aed")},12),
+    E("waste","Study table",["sell"],{qty:1,location:"Spare room",price:2500},9),
+    E("card","Everyday Rewards Card",["groceries"],{network:"1234",rules:"Groceries 5%\nFuel 2%\nOnline shopping 1%",notes:"Sample card, not real"},40),
+    E("card","Travel Card",["travel"],{network:"5678",rules:"Flights 4%\nHotels 4%\nDining 2%",renews:inDays(25),notes:"Annual fee date"},40),
+    E("contact","City Plumbers",["plumbing"],{phone:"+91 90000 00001",address:"Sector 12 Market"},25),
+    E("contact","Neighbourhood Pharmacy",["health"],{phone:"+91 90000 00002, +91 90000 00003",address:"Main Road, Block B"},18),
+    E("contact","Electrician (Ramesh)",["repairs"],{phone:"+91 90000 00004",notes:"Available weekends"},14),
+    E("task","Sam’s birthday",["family"],{kind:"birthday",due:"1992"+inDays(3).slice(4),repeat:"yearly",lead:7},50),
+    E("task","Anniversary dinner",["family"],{kind:"birthday",due:"2015"+inDays(20).slice(4),repeat:"yearly",lead:7},50),
+    E("task","Electricity bill",["bills"],{kind:"monthly",due:inDays(2),repeat:"monthly",lead:5,pay:"Everyday Rewards Card",anchor:day(2)},35),
+    E("task","Car insurance",["bills"],{kind:"annual",due:inDays(12),repeat:"yearly",lead:30,anchor:day(12)},200),
+    E("task","Book plumber for the tap",["home"],{kind:"todo",due:inDays(-1),repeat:"none",lead:0},3),
+    E("note","Spare keys",["home"],{notes:"Spare keys are in the hall drawer, second from the top."},45)
+  ];
+}
+// DEMO-END
 let entries = [], typeFilter = null, tagFilter = null, editing = null, showDone = false, showAll = false, kindFilter = null;
 const PAGES = {home:{label:"Home",types:null}, items:{label:"Items",types:["tool","waste"]}, cards:{label:"Cards",types:["card"]}, contacts:{label:"Contacts",types:["contact"]}, tasks:{label:"Reminders",types:["task"]}};
 const curPage = () => { const h=(location.hash||"").replace("#",""); return PAGES[h] ? h : "home"; };
@@ -168,15 +256,18 @@ const staleDone = e => e.type==="task" && e.data?.done && e.data?.doneAt && (Dat
 // ---- storage: Supabase when configured, else this browser only
 const Store = {
   async load(){
+    if(DEMO){ demoData = demoData || makeDemo(); return demoData.map(x => ({...x})); }
     if(sb){ const {data,error} = await sb.from("entries").select("*").order("created_at",{ascending:false}); if(error) throw error; return data; }
     return JSON.parse(localStorage.getItem("diary") || "[]");
   },
   async save(e){
+    if(DEMO){ const i = demoData.findIndex(x=>x.id===e.id); if(i>=0) demoData[i] = e; else demoData.unshift(e); return; }
     if(sb){ const {error} = await sb.from("entries").upsert(e); if(error) throw error; return; }
     const all = await this.load(); const i = all.findIndex(x=>x.id===e.id);
     i>=0 ? all[i]=e : all.unshift(e); localStorage.setItem("diary", JSON.stringify(all));
   },
   async remove(id){
+    if(DEMO){ demoData = demoData.filter(x=>x.id!==id); return; }
     if(sb){ const {data,error} = await sb.from("entries").delete().eq("id",id).select(); if(error) throw error; if(!data.length) throw new Error("Only the person who added this entry can delete it."); return; }
     const all = (await this.load()).filter(x=>x.id!==id); localStorage.setItem("diary", JSON.stringify(all));
   }
@@ -191,7 +282,8 @@ const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;
 const text = e => [e.title, (e.tags||[]).join(" "), Object.entries(e.data||{}).filter(([k]) => k[0]!=="_").map(([,v]) => v).join(" ")].join(" ").toLowerCase();
 
 function render(){
-  if(!sb) $("notice").innerHTML = '<div class="notice">Local mode: data stays in this browser only. Add your Supabase details in index.html to sync across devices.</div>';
+  if(DEMO) $("notice").innerHTML = '<div class="notice">Demo mode: sample data only. Nothing here is real, and changes reset when you reload.</div>';
+  else if(!sb) $("notice").innerHTML = '<div class="notice">Local mode: data stays in this browser only. Add your Supabase details in index.html to sync across devices.</div>';
   const p = curPage(), pt = PAGES[p].types || Object.keys(TYPES);
   $("nav").innerHTML = Object.entries(PAGES).map(([k,v]) => `<a href="#${k}"${k===p?' aria-current="page"':""}>${v.label}</a>`).join("");
   const q = $("q").value.trim().toLowerCase();
@@ -208,6 +300,7 @@ function render(){
   $("showAll").textContent = showAll ? "Hide all" : "Show all"; $("showAll").setAttribute("aria-expanded", String(showAll));
   if(p==="home"||p==="cards") renderBest(q); else $("best").innerHTML = "";
   $("list").innerHTML = !showResults ? (p==="home" ? "" : '<div class="empty">List hidden. Search, tap a filter, or press Show all.</div>') : shown.length ? shown.map(row).join("") : `<div class="empty">${entries.length ? "Nothing here. Try fewer words, or add an entry." : "No entries yet. Tap “Add entry” to start."}</div>`;
+  hydrate($("list"));
 }
 
 function renderStrips(p){
@@ -244,7 +337,8 @@ function row(e){
   }
   else L.push(esc(d.notes||""));
   const strike = e.type==="task" && d.done ? ' style="text-decoration:line-through"' : "";
-  return `<div class="row" role="button" tabindex="0" data-id="${e.id}"><i style="background:${t.color}"></i><span class="body"><div class="t"${strike}>${esc(e.title)}</div><div class="d">${L.filter(Boolean).join("\n")}</div><div class="tags">${FEATURES.sharing && e.shared ? "👥 shared " : ""}${(e.tags||[]).map(x=>"#"+esc(x)).join(" ")}</div></span><span class="side">${side}</span></div>`;
+  const ph0 = d._photos?.[0], thumb = ph0 ? `<img class="thumb" alt="" data-path="${esc(ph0.t)}">` : "";
+  return `<div class="row" role="button" tabindex="0" data-id="${e.id}"><i style="background:${t.color}"></i><span class="body"><div class="t"${strike}>${esc(e.title)}</div><div class="d">${L.filter(Boolean).join("\n")}</div><div class="tags">${FEATURES.sharing && e.shared ? "👥 shared " : ""}${(e.tags||[]).map(x=>"#"+esc(x)).join(" ")}</div></span><span class="side">${thumb}${side}</span></div>`;
 }
 
 // "Which card?" ranking: when the search matches a rule line on a card, rank cards by that percentage
@@ -273,6 +367,7 @@ function buildFields(type, data={}){
     kd.onchange = apply;
     if(!data.kind && !data.repeat) apply();
   }
+  $("photoBox").hidden = !photosEnabled(type); renderPhotoGrid();
 }
 function openDlg(e){
   editing = e || null;
@@ -280,6 +375,7 @@ function openDlg(e){
   const pt = PAGES[curPage()].types; $("f_type").value = e ? e.type : (typeFilter || (pt ? pt[0] : "tool"));
   $("f_title").value = e ? e.title : "";
   $("f_tags").value = e ? (e.tags||[]).join(", ") : (tagFilter || "");
+  photos = (e?.data?._photos || []).slice(); newPhotos = []; removedPhotos = [];
   buildFields($("f_type").value, e ? e.data : {});
   $("dlgTitle").textContent = e ? "Edit entry" : "Add entry";
   $("del").hidden = !e || !!(e.user_id && e.user_id!==me);
@@ -295,13 +391,25 @@ async function save(){
   if(type==="task" && data.done) data.doneAt = editing?.data?.doneAt || new Date().toISOString();
   if(type==="task" && data.due && ["monthly","quarterly","yearly"].includes(data.repeat)) data.anchor = +data.due.slice(8,10);
   data._updated = new Date().toISOString();
+  const entryId = editing ? editing.id : crypto.randomUUID();
+  const photoOK = photosEnabled(type);
+  let uploaded = [];
+  if(photoOK && newPhotos.length){
+    $("save").disabled = true;
+    try{ uploaded = await Promise.all(newPhotos.map(ph => uploadPhoto(entryId, ph))); }
+    catch(err){ $("save").disabled = false; alert("Photo upload failed: "+err.message); return; }
+    $("save").disabled = false;
+  }
+  const finalPhotos = photoOK ? [...photos, ...uploaded] : [];
+  if(finalPhotos.length) data._photos = finalPhotos;
+  const toDelete = [...removedPhotos, ...(photoOK ? [] : photos)];
   const entry = {
-    id: editing ? editing.id : crypto.randomUUID(), type, title: $("f_title").value.trim(), data,
+    id: entryId, type, title: $("f_title").value.trim(), data,
     tags: $("f_tags").value.split(",").map(s=>s.trim().toLowerCase()).filter(Boolean),
     created_at: editing ? editing.created_at : new Date().toISOString()
   };
   if(FEATURES.sharing && sb) entry.shared = $("f_shared").checked;
-  try{ await Store.save(entry); $("dlg").close(); await refresh(); }
+  try{ await Store.save(entry); await removeFiles(toDelete); $("dlg").close(); await refresh(); }
   catch(err){ alert("Could not save: "+err.message); }
 }
 
@@ -312,7 +420,7 @@ $("showAll").onclick = () => { showAll = !showAll; if(showAll){ $("q").value = "
 $("cancel").onclick = () => $("dlg").close();
 $("save").onclick = save;
 $("f_type").onchange = () => { buildFields($("f_type").value); if(!editing && FEATURES.sharing && sb) $("f_shared").checked = !!DEFAULT_SHARED[$("f_type").value]; };
-$("del").onclick = async () => { if(editing && confirm("Delete “"+editing.title+"”?")){ try{ await Store.remove(editing.id); $("dlg").close(); await refresh(); }catch(err){ alert("Could not delete: "+err.message); } } };
+$("del").onclick = async () => { if(editing && confirm("Delete “"+editing.title+"”?")){ try{ await Store.remove(editing.id); await removeFiles(editing.data?._photos || []); $("dlg").close(); await refresh(); }catch(err){ alert("Could not delete: "+err.message); } } };
 $("list").onclick = async ev => {
   if(ev.target.closest("a")) return;
   const tk = ev.target.closest(".tick");
@@ -369,6 +477,27 @@ $("impFile").onchange = async ev => {
 };
 
 */
+$("addPhoto").onclick = () => $("f_photo").click();
+$("f_photo").onchange = async ev => {
+  const files = [...ev.target.files]; ev.target.value = "";
+  for(const f of files){
+    if(photos.length + newPhotos.length >= MAX_PHOTOS) break;
+    try{ const full = await shrink(f,1200,.8), thumb = await shrink(f,240,.7); newPhotos.push({full, thumb, url: URL.createObjectURL(thumb)}); }
+    catch(err){ alert("Could not use "+f.name+": "+err.message); }
+  }
+  renderPhotoGrid();
+};
+$("photoGrid").onclick = async ev => {
+  const rm = ev.target.closest(".prm");
+  if(rm){
+    if(rm.dataset.n !== undefined){ const [x] = newPhotos.splice(+rm.dataset.n,1); URL.revokeObjectURL(x.url); }
+    else { const [x] = photos.splice(+rm.dataset.i,1); removedPhotos.push(x); }
+    renderPhotoGrid(); return;
+  }
+  const a = ev.target.closest(".plink");
+  if(a){ ev.preventDefault(); if(DEMO) return; await signed([a.dataset.full]); const u = urlCache.get(a.dataset.full)?.url; if(u) window.open(u, "_blank", "noopener"); }
+};
+
 // ---- login (Supabase Auth, email + password). Local mode (no Supabase keys) skips it.
 let me = null, loadedFor;
 function setSession(session){
